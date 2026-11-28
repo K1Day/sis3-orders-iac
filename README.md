@@ -68,3 +68,46 @@ Region: `us-east-1` (change with `export AWS_REGION=...`).
 Cost: ~$0.03–0.05/hour while running (ALB + 1 small Fargate task). Run `destroy.sh` after the demo.
 
 Practice 7: CI/CD test
+## Observability (Practice 8)
+
+### Custom metric
+The consumer Lambda writes a log line in Embedded Metric Format (EMF) for every message it handles.
+CloudWatch turns it into a metric:
+
+- Namespace: `SIS3/Payments`
+- Metric: `PaymentsHandled` (Count)
+- Dimension: `Result` (`PROCESSED`, `DUPLICATE_SKIPPED` or `FAILED`)
+
+I used only one dimension with three possible values, so there is no extra cost.
+Payment IDs stay in the log line and are not used as dimensions.
+
+### Logs Insights query
+Saved in CloudWatch as `payments-by-result`. It counts how many payments ended with each result:
+
+```
+fields @timestamp, result, paymentId
+| filter ispresent(result)
+| stats count(*) as n by result
+| sort n desc
+```
+
+### Alarm
+`sis3-dlq-not-empty` watches the dead-letter queue (metric `ApproximateNumberOfMessagesVisible`, Maximum,
+1 minute, 1 of 1 datapoints, threshold > 0). I chose it because a message in the DLQ means a payment
+failed all retries and someone has to look at it. Missing data is treated as not breaching, because an empty
+queue sends no data. The alarm sends an email through an SNS topic. I confirmed the email subscription and
+tested the alarm with a poison message, which moved to ALARM and sent the email.
+
+### Tracing
+Active tracing (Lambda service traces) is turned on for the consumer function. The trace map shows
+Client, the Lambda service and the Lambda function. The timeline of one trace shows the Init phase
+(cold start) separately from the function itself.
+
+### Dashboard
+`dashboard.json` is the exported CloudWatch dashboard `sis3-dashboard`. It has the alarm status and one
+widget for each signal:
+
+- Traffic: payments processed
+- Errors: failed payments
+- Latency: Lambda Duration p99
+- Saturation: age of the oldest message in the main queue
