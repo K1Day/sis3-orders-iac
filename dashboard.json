@@ -1,0 +1,89 @@
+{
+    "widgets": [
+        {
+            "type": "metric",
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 6,
+            "properties": {
+                "metrics": [
+                    [ "SIS3/Payments", "PaymentsHandled", "Result", "PROCESSED" ]
+                ],
+                "view": "timeSeries",
+                "stacked": false,
+                "region": "us-east-1",
+                "title": "Traffic - payments processed",
+                "stat": "Sum",
+                "period": 60
+            }
+        },
+        {
+            "type": "metric",
+            "x": 6,
+            "y": 0,
+            "width": 6,
+            "height": 6,
+            "properties": {
+                "metrics": [
+                    [ "SIS3/Payments", "PaymentsHandled", "Result", "FAILED" ]
+                ],
+                "view": "timeSeries",
+                "stacked": false,
+                "region": "us-east-1",
+                "stat": "Sum",
+                "period": 60,
+                "title": "Errors - failed payments"
+            }
+        },
+        {
+            "type": "metric",
+            "x": 12,
+            "y": 0,
+            "width": 6,
+            "height": 6,
+            "properties": {
+                "metrics": [
+                    [ "AWS/Lambda", "Duration", "FunctionName", "sis3-dev-app-ConsumerFunction-7nykdwdPN6VR" ]
+                ],
+                "view": "timeSeries",
+                "stacked": false,
+                "region": "us-east-1",
+                "stat": "p99",
+                "period": 60,
+                "title": "Latency - consumer p99"
+            }
+        },
+        {
+            "type": "metric",
+            "x": 18,
+            "y": 0,
+            "width": 6,
+            "height": 6,
+            "properties": {
+                "metrics": [
+                    [ "AWS/SQS", "ApproximateAgeOfOldestMessage", "QueueName", "sis3-dev-app-PaymentsQueue-FeJN7CqUjcDW" ]
+                ],
+                "view": "timeSeries",
+                "stacked": false,
+                "region": "us-east-1",
+                "stat": "Maximum",
+                "period": 60,
+                "title": "Saturation - oldest message age"
+            }
+        },
+        {
+            "type": "alarm",
+            "x": 0,
+            "y": 6,
+            "width": 6,
+            "height": 2,
+            "properties": {
+                "title": "",
+                "alarms": [
+                    "arn:aws:cloudwatch:us-east-1:002493919083:alarm:sis3-dlq-not-empty"
+                ]
+            }
+        }
+    ]
+}
