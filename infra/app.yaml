@@ -268,6 +268,13 @@ Resources:
           ACCOUNTS_TABLE = os.environ["ACCOUNTS_TABLE"]
           TTL_SECONDS = 7 * 24 * 3600
 
+          def emit(result):
+              print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000),
+                  "CloudWatchMetrics": [{"Namespace": "SIS3/Payments",
+                      "Dimensions": [["Result"]],
+                      "Metrics": [{"Name": "PaymentsHandled", "Unit": "Count"}]}]},
+                  "Result": result, "PaymentsHandled": 1}))
+
 
           def is_duplicate(err):
               reasons = err.response.get("CancellationReasons", [])
@@ -298,14 +305,18 @@ Resources:
                               "ExpressionAttributeValues": {":a": {"N": str(body["amount"])}}}},
                       ])
                       print(json.dumps({"result": "PROCESSED", "paymentId": payment_id, "messageId": msg_id}))
+                      emit("PROCESSED")
                   except ddb.exceptions.TransactionCanceledException as err:
                       if is_duplicate(err):
                           print(json.dumps({"result": "DUPLICATE_SKIPPED", "paymentId": payment_id, "messageId": msg_id}))
+                          emit("DUPLICATE_SKIPPED")
                       else:
                           print(json.dumps({"result": "FAILED", "error": str(err), "messageId": msg_id}))
+                          emit("FAILED")
                           failed.append({"itemIdentifier": msg_id})
                   except Exception as err:
                       print(json.dumps({"result": "FAILED", "error": str(err), "messageId": msg_id}))
+                      emit("FAILED")
                       failed.append({"itemIdentifier": msg_id})
               return {"batchItemFailures": failed}
 
