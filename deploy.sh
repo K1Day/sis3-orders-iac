@@ -20,6 +20,7 @@ echo "== [1/3] ECR repository stack: $ECR_STACK"
 aws cloudformation deploy --region "$REGION" \
   --stack-name "$ECR_STACK" \
   --template-file infra/ecr.yaml \
+  --tags Project=sis3 Environment="$ENV_NAME" Owner=dayana \
   $ROLE_ARGS \
   --no-fail-on-empty-changeset
 
@@ -47,7 +48,8 @@ aws cloudformation deploy --region "$REGION" \
   --stack-name "$APP_STACK" \
   --template-file infra/app.yaml \
   --capabilities CAPABILITY_IAM \
-  --parameter-overrides EnvName="$ENV_NAME" ImageUri="$IMAGE" \
+  --parameter-overrides EnvName="$ENV_NAME" ImageUri="$IMAGE" AlarmEmail="${ALARM_EMAIL:-}" \
+  --tags Project=sis3 Environment="$ENV_NAME" Owner=dayana \
   $ROLE_ARGS \
   --no-fail-on-empty-changeset
 
