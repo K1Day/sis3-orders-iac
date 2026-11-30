@@ -22,6 +22,13 @@ Parameters:
     Type: Number
     Default: 3
     AllowedValues: [1, 3, 5, 7, 14, 30]
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Email for alarm notifications (empty = no email subscription). Confirm the SNS email after deploy.
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
 
 Resources:
   # ------------------------------------------------------------------ network
@@ -242,6 +249,9 @@ Resources:
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !GetAtt ConsumerLogGroup.Arn
+              - Effect: Allow # X-Ray does not support resource-level permissions
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
+                Resource: "*"
 
   ConsumerFunction:
     Type: AWS::Lambda::Function
@@ -251,6 +261,8 @@ Resources:
       Role: !GetAtt ConsumerRole.Arn
       Timeout: 30
       MemorySize: 128
+      TracingConfig:
+        Mode: Active # X-Ray: Lambda service traces + cold start (Init) segment
       LoggingConfig:
         LogGroup: !Ref ConsumerLogGroup
         LogFormat: Text
@@ -267,6 +279,13 @@ Resources:
           PROCESSED_TABLE = os.environ["PROCESSED_TABLE"]
           ACCOUNTS_TABLE = os.environ["ACCOUNTS_TABLE"]
           TTL_SECONDS = 7 * 24 * 3600
+
+
+          def log(level, message, **fields):
+              # one JSON object per line -> filter in Logs Insights by correlationId
+              print(json.dumps({"level": level, "service": "payments-consumer",
+                                "message": message, **fields}))
+
 
           def emit(result):
               print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000),
@@ -285,6 +304,9 @@ Resources:
               failed = []
               for record in event["Records"]:
                   msg_id = record["messageId"]
+                  # correlationId travels from the API: SNS raw delivery keeps message attributes
+                  attrs = record.get("messageAttributes", {})
+                  cid = attrs.get("correlationId", {}).get("stringValue", "none")
                   payment_id = None
                   try:
                       body = json.loads(record["body"])
@@ -304,18 +326,22 @@ Resources:
                               "UpdateExpression": "ADD balance :a",
                               "ExpressionAttributeValues": {":a": {"N": str(body["amount"])}}}},
                       ])
-                      print(json.dumps({"result": "PROCESSED", "paymentId": payment_id, "messageId": msg_id}))
+                      log("INFO", "payment processed", result="PROCESSED", paymentId=payment_id,
+                          messageId=msg_id, correlationId=cid)
                       emit("PROCESSED")
                   except ddb.exceptions.TransactionCanceledException as err:
                       if is_duplicate(err):
-                          print(json.dumps({"result": "DUPLICATE_SKIPPED", "paymentId": payment_id, "messageId": msg_id}))
+                          log("INFO", "duplicate skipped", result="DUPLICATE_SKIPPED",
+                              paymentId=payment_id, messageId=msg_id, correlationId=cid)
                           emit("DUPLICATE_SKIPPED")
                       else:
-                          print(json.dumps({"result": "FAILED", "error": str(err), "messageId": msg_id}))
+                          log("ERROR", "transaction failed", result="FAILED", error=str(err),
+                              messageId=msg_id, correlationId=cid)
                           emit("FAILED")
                           failed.append({"itemIdentifier": msg_id})
                   except Exception as err:
-                      print(json.dumps({"result": "FAILED", "error": str(err), "messageId": msg_id}))
+                      log("ERROR", "processing failed", result="FAILED", error=str(err),
+                          messageId=msg_id, correlationId=cid)
                       emit("FAILED")
                       failed.append({"itemIdentifier": msg_id})
               return {"batchItemFailures": failed}
@@ -330,6 +356,128 @@ Resources:
       FunctionResponseTypes: [ReportBatchItemFailures]
       ScalingConfig:
         MaximumConcurrency: 2
+
+  # ------------------------------------------------------------------ observability (week 13 / SIS 4)
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  DlqNotEmptyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A message reached the DLQ - a payment could not be processed after 5 attempts
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt PaymentsDlq.QueueName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  Api5xxRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: More than 5 percent of API requests returned 5xx over 2 of 3 minutes
+      Metrics:
+        - Id: rate
+          Expression: IF(req > 0, 100 * err / req, 0)
+          Label: 5xx rate (%)
+          ReturnData: true
+        - Id: err
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_Target_5XX_Count
+              Dimensions:
+                - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+            Period: 60
+            Stat: Sum
+        - Id: req
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: RequestCount
+              Dimensions:
+                - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+            Period: 60
+            Stat: Sum
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  ConsumerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Consumer Lambda reported errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref ConsumerFunction }]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-overview"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {"type": "metric", "x": 0, "y": 0, "width": 12, "height": 6, "properties": {
+              "title": "Traffic and errors (ALB)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+              "metrics": [
+                ["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}"],
+                ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}"]]}},
+            {"type": "metric", "x": 12, "y": 0, "width": 12, "height": 6, "properties": {
+              "title": "API latency p99 (s)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "p99", "period": 60,
+              "metrics": [
+                ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}"]]}},
+            {"type": "metric", "x": 0, "y": 6, "width": 12, "height": 6, "properties": {
+              "title": "Consumer Lambda: invocations and errors", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+              "metrics": [
+                ["AWS/Lambda", "Invocations", "FunctionName", "${ConsumerFunction}"],
+                ["AWS/Lambda", "Errors", "FunctionName", "${ConsumerFunction}"]]}},
+            {"type": "metric", "x": 12, "y": 6, "width": 12, "height": 6, "properties": {
+              "title": "Consumer Lambda duration p99 (ms)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "p99", "period": 60,
+              "metrics": [
+                ["AWS/Lambda", "Duration", "FunctionName", "${ConsumerFunction}"]]}},
+            {"type": "metric", "x": 0, "y": 12, "width": 12, "height": 6, "properties": {
+              "title": "Queue depth and DLQ", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 60,
+              "metrics": [
+                ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${PaymentsQueue.QueueName}"],
+                ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${PaymentsDlq.QueueName}"]]}},
+            {"type": "metric", "x": 12, "y": 12, "width": 12, "height": 6, "properties": {
+              "title": "Payments handled by result (custom EMF metric)", "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+              "metrics": [
+                ["SIS3/Payments", "PaymentsHandled", "Result", "PROCESSED"],
+                ["SIS3/Payments", "PaymentsHandled", "Result", "DUPLICATE_SKIPPED"],
+                ["SIS3/Payments", "PaymentsHandled", "Result", "FAILED"]]}},
+            {"type": "alarm", "x": 0, "y": 18, "width": 24, "height": 3, "properties": {
+              "title": "Alarms",
+              "alarms": ["${DlqNotEmptyAlarm.Arn}", "${Api5xxRateAlarm.Arn}", "${ConsumerErrorsAlarm.Arn}"]}}
+          ]
+        }
 
   # ------------------------------------------------------------------ container (week 10)
   ExecutionRole:
@@ -448,3 +596,7 @@ Outputs:
     Value: !Ref ApiLogGroup
   ConsumerLogGroupName:
     Value: !Ref ConsumerLogGroup
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+  DashboardName:
+    Value: !Sub "${AWS::StackName}-overview"
